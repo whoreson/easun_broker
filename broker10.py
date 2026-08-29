@@ -1342,6 +1342,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   }}
   .setting-num:focus {{ outline: none; border-color: #0284c7; }}
   .setting-unit {{ font-size: .75rem; color: var(--text-meta); }}
+  .refresh-all-btn {{
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: .78rem;
+    cursor: pointer;
+    float: right;
+    margin-top: 4px;
+    transition: border-color .15s;
+  }}
+  .refresh-all-btn:hover {{ border-color: #0284c7; }}
+  .setting-refresh {{
+    display: inline-block;
+    margin-left: 4px;
+    cursor: pointer;
+    opacity: 0.4;
+    font-size: .85em;
+    transition: opacity .15s;
+    user-select: none;
+  }}
+  .setting-refresh:hover {{ opacity: 1; }}
 </style>
 </head>
 <body>
@@ -1446,6 +1469,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       delete _pendingSet[key];
       await setSetting(key, value);
     }}, 800);
+  }}
+
+  /* Refresh one or all settings from the inverter */
+  async function refreshSetting(key) {{
+    const st = document.getElementById('st-' + key);
+    if (st) {{ st.textContent = '\u21bb'; st.className = 'setting-status busy'; }}
+    try {{
+      const r = await fetch('/query', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{key}})
+      }});
+      if (r.ok && st) {{ st.textContent = '\u2713'; st.className = 'setting-status ok'; }}
+      if (st) setTimeout(() => {{ if (st.textContent === '\u2713') {{ st.textContent=''; st.className='setting-status'; }} }}, 2000);
+    }} catch(e) {{ if (st) {{ st.textContent='err'; st.className='setting-status err'; }} }}
+  }}
+  async function refreshAllSettings() {{
+    document.querySelectorAll('.setting-status').forEach(s => {{ s.textContent='\u21bb'; s.className='setting-status busy'; }});
+    try {{
+      const r = await fetch('/query', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{key:'all'}}) }});
+      if (r.ok) {{
+        document.querySelectorAll('.setting-status').forEach(s => {{ s.textContent='\u2713'; s.className='setting-status ok'; }});
+        setTimeout(() => {{ document.querySelectorAll('.setting-status').forEach(s => {{ if(s.textContent==='\u2713'){{s.textContent='';s.className='setting-status';}}}}); }}, 2000);
+      }}
+    }} catch(e) {{}}
   }}
 </script>
 </body>
@@ -1615,7 +1663,8 @@ def build_dashboard():
         html += "</div>"
 
         # ── Settings panel ──────────────────────────────────────
-        html += '<div class="section-heading">Inverter Settings</div>'
+        html += '<div class="section-heading">Inverter Settings ' \
+                '<button class="refresh-all-btn" onclick="refreshAllSettings()">&#x21bb; Refresh All</button></div>'
 
         # Group into sections
         bool_settings = {k: v for k, v in SETTINGS_REGISTERS.items() if v["type"] == "bool"}
@@ -1637,7 +1686,7 @@ def build_dashboard():
             on_change = f"setSetting('{key}', this.checked)"
             html += (
                 f'<div class="setting-card">'
-                f'<div class="setting-label">{label}<small>{state_hint}</small></div>'
+                f'<div class="setting-label">{label}<span class="setting-refresh" onclick="refreshSetting(\'{key}\')" title="Re-query">&#x21bb;</span><small>{state_hint}</small></div>'
                 f'<label class="sw" title="{label}">'
                 f'<input type="checkbox" id="sw-{key}" {checked} onchange="{on_change}">'
                 f'<span class="sw-track"></span>'
@@ -1670,7 +1719,7 @@ def build_dashboard():
                 on_change = f"setSetting('{key}', parseInt(this.value))"
                 html += (
                     f'<div class="setting-card">'
-                    f'<div class="setting-label">{label}<small>{state_hint}</small></div>'
+                    f'<div class="setting-label">{label}<span class="setting-refresh" onclick="refreshSetting(\'{key}\')" title="Re-query">&#x21bb;</span><small>{state_hint}</small></div>'
                     f'<select class="setting-select" id="sw-{key}" onchange="{on_change}">{opts}</select>'
                     f'<span class="setting-status" id="st-{key}"></span>'
                     f'</div>'
@@ -1700,7 +1749,7 @@ def build_dashboard():
                     on_change = f"setSetting('{key}', parseInt(this.value))"
                     html += (
                         f'<div class="setting-card">'
-                        f'<div class="setting-label">{label}<small>{state_hint}</small></div>'
+                        f'<div class="setting-label">{label}<span class="setting-refresh" onclick="refreshSetting(\'{key}\')" title="Re-query">&#x21bb;</span><small>{state_hint}</small></div>'
                         f'<select class="setting-select" id="sw-{key}" onchange="{on_change}">{opts}</select>'
                         f'<span class="setting-status" id="st-{key}"></span>'
                         f'</div>'
@@ -1709,7 +1758,7 @@ def build_dashboard():
                     on_change = f"queueSet('{key}', parseFloat(this.value))"
                     html += (
                         f'<div class="setting-card setting-card-wide">'
-                        f'<div class="setting-label">{label}<small>{state_hint}</small></div>'
+                        f'<div class="setting-label">{label}<span class="setting-refresh" onclick="refreshSetting(\'{key}\')" title="Re-query">&#x21bb;</span><small>{state_hint}</small></div>'
                         f'<div class="setting-num-row">'
                         f'<input type="number" class="setting-num" id="sw-{key}"'
                         f' min="{mn_disp}" max="{mx_disp}" step="{step_disp}"'
@@ -1791,11 +1840,16 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
-        if path != "/set":
+        if path == "/set":
+            self._handle_set()
+        elif path == "/query":
+            self._handle_query()
+        else:
             self.send_response(404)
             self.end_headers()
             return
 
+    def _handle_set(self):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
         try:
@@ -1865,6 +1919,39 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
+
+    def _handle_query(self):
+        """Re-query one or all settings from the inverter."""
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        try:
+            req = json.loads(body)
+        except Exception:
+            self._json_reply(400, {"error": "bad JSON"})
+            return
+
+        key = req.get("key", "all")
+        with active_conn_lock:
+            sock = active_conn
+            dev  = active_device_id
+        if sock is None or not dev:
+            self._json_reply(503, {"error": "dongle not connected"})
+            return
+
+        keys = list(SETTINGS_REGISTERS.keys()) if key == "all" else [key]
+
+        def _do_query():
+            for skey in keys:
+                try:
+                    tok = send_modbus_query(sock, dev, skey)
+                    with pending_rpc_lock:
+                        pending_rpc[tok] = {"key": skey, "action": "query"}
+                except Exception as e:
+                    log.warning(f"  /query {skey}: {e}")
+                time.sleep(0.4)
+
+        threading.Thread(target=_do_query, daemon=True).start()
+        self._json_reply(200, {"ok": True, "queried": keys})
 
 def _send_telegram_msg(chat_id: str, message: str):
     """Send a message via Telegram Bot API. Silently skips if no token configured."""
