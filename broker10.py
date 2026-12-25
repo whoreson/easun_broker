@@ -151,30 +151,27 @@ MODE_NAMES = {
 
 
 def calc_bat_soc(bat_v: float) -> dict:
-    """Estimate LiFePO4 SOC from battery voltage.
+    """Estimate LiFePO4 SOC from battery voltage (voltage-only, no coulomb counting).
 
-    Empirical voltage-to-SOC curve based on user's real-world data.
-    25.6V = 100% confirmed as true resting OCV after a full day of charging
-    with no load and no PV trickle.
+    Empirical voltage-to-SOC curve from a full discharge cycle observed Aug 29-30 2026.
+    Battery was in bypass mode all night, discharging from household loads only.
+    bat_current is meaningless on this inverter (correlated with AC load, not battery),
+    so voltage is the only reliable indicator.
 
-    The lower points are estimated from typical 8S LiFePO4 curves scaled
-    to match the 25.6V = 100% anchor:
-      25.6V = 100% (resting, fully charged)
-      25.2V =  60%
-      24.8V =  30%
-      24.4V =  10%
-      24.0V =   0% (safe cutoff, 3.0V/cell)
-
-    LiFePO4 discharge curve is extremely flat near full charge,
-    so voltage-based SOC is inherently approximate in the 24-25.6V range.
-    Coulomb counting is blended in for smoother estimates.
+    Anchors:
+      25.5V = 100% (confirmed resting OCV after full charge)
+      ~21.0V = 20% (LiFePO4 knee where curve steepens, ~03:36 Aug 30)
+      17.9V = 0% (BMS hard cutoff, 11:25 Aug 30)
+    Intermediate points interpolated from smooth overnight discharge data.
     """
     points = [
-        (25.6, 100),
-        (25.2,  60),
-        (24.8,  30),
-        (24.4,  10),
-        (24.0,   0),
+        (25.5, 100),
+        (24.5,  65),
+        (23.5,  45),
+        (22.5,  30),
+        (21.0,  20),
+        (19.5,  10),
+        (18.0,   0),
     ]
     if bat_v >= points[0][0]:
         return {"value": 100, "unit": "%"}
@@ -188,97 +185,32 @@ def calc_bat_soc(bat_v: float) -> dict:
 
 
 # ================================================================
-# Coulomb-counting SOC estimator
+# SOC estimator (voltage-only)
 # ================================================================
-# LiFePO4 voltage is unreliable under load/charge. We use a simple coulomb
-# counter seeded from the voltage estimate when the battery is near-rest
-# (current < 1A threshold). The counter drifts over time but gives a much
-# better real-time estimate than voltage alone during active charge/discharge.
+# bat_current on this inverter is meaningless (correlated with AC household
+# load even in bypass mode), so coulomb counting is impossible.
+# We use voltage-only estimation with a simple exponential moving average
+# to smooth out the oscillating voltage readings during mode switches.
 
-BAT_CAPACITY_AH = 150      # Assumed battery capacity (adjust if known)
-BAT_REST_THRESHOLD = 1.0   # A - below this, voltage-based SOC is trusted
-_SOC_FILE = "/tmp/easun_soc.state"
-
-# Load persisted SOC state or start fresh
-_soc_state = {"soc": 0.0, "last_time": 0, "seeded": False}
-try:
-    with open(_SOC_FILE) as f:
-        parts = f.read().strip().split()
-        _soc_state["soc"] = float(parts[0])
-        _soc_state["last_time"] = float(parts[1])
-        _soc_state["seeded"] = True
-except Exception:
-    pass
-
-
-def _persist_soc():
-    """Persist SOC state to disk for survival across broker restarts."""
-    try:
-        with open(_SOC_FILE, "w") as f:
-            f.write(f"{_soc_state['soc']:.1f} {_soc_state['last_time']:.0f}\n")
-    except Exception:
-        pass
+_SOC_SMOOTH_ALPHA = 0.3    # EMA smoothing factor (0.1=very smooth, 0.5=responsive)
+_soc_smoothed = None
 
 
 def update_soc_estimate(bat_v: float, bat_a: float) -> dict:
-    """Update SOC using coulomb counting, seeded from voltage-corrected estimate.
+    """Estimate SOC from battery voltage with EMA smoothing.
 
-    Under charge/discharge, battery voltage deviates from OCV (open-circuit
-    voltage) due to internal resistance and concentration overpotential.
-    We correct the measured voltage to estimate OCV before looking up SOC.
-
-    Correction model (approximate for LiFePO4):
-      Charging:  OCV ~ V_measured - 0.5V - (I * 0.15V/A)  [clamp to min 23V]
-      Discharging: OCV ~ V_measured + 0.3V + (abs(I) * 0.1V/A)
-      Rest (|I| < 1A): OCV ~ V_measured (no correction)
+    The inverter's bat_voltage oscillates when switching between modes
+    (e.g. 22V during heavy load -> 27V during light load in bypass).
+    An exponential moving average smooths these out while still tracking
+    the underlying discharge trend.
     """
-    global _soc_state
-    now = time.time()
-
-    # Estimate OCV from measured voltage + current
-    if abs(bat_a) < BAT_REST_THRESHOLD:
-        ocv = bat_v
-    elif bat_a > 0:
-        # Charging: voltage is elevated by concentration overpotential.
-        # At 2-3A: ~0.5V above OCV. At higher currents: more.
-        ocv = bat_v - 0.5 - abs(bat_a) * 0.03
+    global _soc_smoothed
+    if _soc_smoothed is None:
+        _soc_smoothed = bat_v
     else:
-        # Discharging: voltage sags under load.
-        # At 2.2A (typical evening load): sag ~0.1V (25.6V rest -> 25.5V loaded)
-        # At 8.6A (well pump): sag ~2.7V (non-linear, concentration polarization)
-        # Linear model only works at low currents. Use conservative correction
-        # that's accurate in the 1-3A range where we spend most time.
-        ocv = bat_v + 0.05 + abs(bat_a) * 0.05
+        _soc_smoothed = _SOC_SMOOTH_ALPHA * bat_v + (1 - _SOC_SMOOTH_ALPHA) * _soc_smoothed
 
-    # Clamp OCV to practical bounds
-    ocv = max(23.0, min(25.6, ocv))
-
-    # Voltage-based seed/update: always update from corrected voltage,
-    # but blend with coulomb count to avoid sudden jumps
-    v_soc = calc_bat_soc(ocv)
-    v_pct = float(v_soc["value"])
-
-    # Coulomb counting: integrate current over time
-    dt = now - _soc_state["last_time"] if _soc_state["last_time"] else 0
-    coulomb_soc = _soc_state["soc"]
-    if dt > 0 and _soc_state["seeded"]:
-        ah_change = bat_a * dt / 3600.0
-        soc_change = ah_change / BAT_CAPACITY_AH * 100.0
-        coulomb_soc = max(0, min(100, _soc_state["soc"] + soc_change))
-
-    # Blend: when just starting, trust voltage more. Once seeded,
-    # trust coulomb count more but gently pull toward voltage estimate.
-    if not _soc_state["seeded"]:
-        # First reading: use voltage-corrected estimate directly
-        _soc_state["soc"] = v_pct
-        _soc_state["seeded"] = True
-    else:
-        # Blend 70% coulomb + 30% voltage (voltage as soft anchor)
-        _soc_state["soc"] = 0.7 * coulomb_soc + 0.3 * v_pct
-
-    _soc_state["last_time"] = now
-    _persist_soc()
-    return {"value": round(_soc_state["soc"], 0), "unit": "%"}
+    return calc_bat_soc(_soc_smoothed)
 
 
 # ================================================================
@@ -348,6 +280,288 @@ def zabbix_insert(decoded: dict):
                 log.debug(f"  ? zabbix: all {len(rows)} values unchanged, skipped")
     except Exception as e:
         log.warning(f"  zabbix DB write failed: {e}")
+
+
+# ================================================================
+# Built-in history graph
+# ================================================================
+GRAPH_ITEMS = ("out_power", "grid_voltage", "pv_power", "pv_voltage")
+
+
+def read_history(t_from: int, t_to: int, points: int) -> dict:
+    """Downsample history to about `points` buckets: [clock, avg, min, max]."""
+    bucket = max(1, (t_to - t_from + points - 1) // points)
+    out = {"now": int(time.time()), "bucket": bucket, "series": {}, "alive": False}
+    db = sqlite3.connect(ZABBIX_DB)
+    try:
+        for name in GRAPH_ITEMS:
+            itemid = ZABBIX_ITEMS[name][0]
+            prev = db.execute(
+                "SELECT clock, value FROM history WHERE itemid=? AND clock<? "
+                "ORDER BY clock DESC LIMIT 1", (itemid, t_from)).fetchone()
+            rows = db.execute(
+                "SELECT (clock-?)/? AS k, AVG(value), MIN(value), MAX(value) FROM history "
+                "WHERE itemid=? AND clock>=? AND clock<=? GROUP BY k ORDER BY k",
+                (t_from, bucket, itemid, t_from, t_to)).fetchall()
+            if prev and t_from - prev[0] <= 600:
+                out["alive"] = True
+            out["series"][name] = {
+                "prev": prev[1] if prev else None,
+                "points": [[t_from + int(k) * bucket, round(a, 2), lo, hi]
+                           for k, a, lo, hi in rows],
+            }
+    finally:
+        db.close()
+    return out
+
+
+# Plain ES5 on purpose (old browsers). Not passed through str.format().
+GRAPH_HTML = r"""
+<style>
+  #graph-box { background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin-bottom: 16px; }
+  #graph-box button { margin: 0 4px 4px 0; padding: 2px 9px; cursor: pointer; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 4px; }
+  #graph-box button.on { background: #0284c7; border-color: #0284c7; color: #fff; }
+  #graph { display: block; width: 100%; height: 220px; cursor: crosshair; }
+  #graph-info, #graph-legend { font-size: 12px; color: var(--text-meta); }
+  #graph-legend span { display: inline-block; margin-right: 14px; }
+  #graph-legend i { display: inline-block; width: 9px; height: 9px; margin-right: 4px; }
+</style>
+<div id="graph-box">
+  <div id="graph-bar"></div>
+  <canvas id="graph"></canvas>
+  <div id="graph-legend"></div>
+  <div id="graph-info"></div>
+</div>
+<script>
+(function () {
+  var SPANS = [['H1',3600],['H4',14400],['H8',28800],['D1',86400],['D30',2592000],['Y1',31536000]];
+  var SERIES = [['out_power','Output power W','#c81e1e'],['grid_voltage','Grid V','#1f9d3a'],
+                ['pv_power','PV power W','#b8a800'],['pv_voltage','PV V','#5b6ee1']];
+  var L = 44, R = 8, T = 6, B = 18, H = 220;
+  var cv = document.getElementById('graph'), bar = document.getElementById('graph-bar');
+  if (!cv.getContext) return;
+  var skew = 0, span = 28800, live = true, a, b, data = null, drag = null, xhr = null, buttons = [];
+
+  function now() { return Math.floor(new Date().getTime() / 1000) + skew; }
+  function view(from, to) {
+    var n = now();
+    span = Math.round(Math.max(60, to - from));
+    live = to >= n - Math.max(60, span * 0.01);
+    b = Math.round(live ? n : to);
+    a = b - span;
+    mark(); load();
+  }
+  function mark() {
+    for (var i = 0; i < SPANS.length; i++) buttons[i].className = SPANS[i][1] === span ? 'on' : '';
+    buttons[SPANS.length].className = live ? 'on' : '';
+  }
+  function button(label, fn) {
+    var e = document.createElement('button');
+    e.type = 'button'; e.innerHTML = label; e.onclick = fn;
+    bar.appendChild(e); buttons.push(e);
+  }
+  function preset(s) {
+    return function () {
+      if (live) view(now() - s, now());
+      else view((a + b - s) / 2, (a + b + s) / 2);   /* keep looking at the same moment */
+    };
+  }
+  for (var i = 0; i < SPANS.length; i++) button(SPANS[i][0], preset(SPANS[i][1]));
+  button('Now', function () { view(now() - span, now()); });
+
+  function load() {
+    if (xhr) { xhr.onreadystatechange = function () {}; xhr.abort(); }
+    var r = xhr = new XMLHttpRequest();
+    r.open('GET', '/history?from=' + a + '&to=' + b + '&n=' + Math.max(100, cv.clientWidth - L - R) +
+                  '&_=' + new Date().getTime(), true);
+    r.onreadystatechange = function () {
+      if (r.readyState !== 4) return;
+      xhr = null;
+      var msg = '';
+      try {
+        var j = JSON.parse(r.responseText);
+        if (j.error) msg = 'Could not read history: ' + j.error;
+        else { data = j; data.from = a; data.to = b; skew = j.now - Math.floor(new Date().getTime() / 1000); }
+      } catch (e) { msg = 'Could not load history. Is the broker running?'; }
+      draw();
+      if (msg) document.getElementById('graph-info').innerHTML = msg.replace(/</g, '&lt;');
+    };
+    r.send();
+  }
+
+  function two(n) { return (n < 10 ? '0' : '') + n; }
+  function stamp(t, s) {
+    var d = new Date(t * 1000), day = two(d.getDate()) + '.' + two(d.getMonth() + 1);
+    var hm = two(d.getHours()) + ':' + two(d.getMinutes());
+    if (s > 17280000) return two(d.getMonth() + 1) + '.' + d.getFullYear();
+    if (s > 604800) return day;
+    return s > 86400 ? day + ' ' + hm : hm;
+  }
+
+  /* Stretches during which anything at all was logged; longer silence is drawn as a gap. */
+  function segments() {
+    var t = [], seg = [], gap = Math.max(600, data.bucket * 3), i, k, p;
+    if (data.alive) t.push(data.from);
+    for (k = 0; k < SERIES.length; k++) {
+      p = data.series[SERIES[k][0]].points;
+      for (i = 0; i < p.length; i++) t.push(p[i][0]);
+    }
+    t.sort(function (x, y) { return x - y; });
+    for (i = 0; i < t.length; i++) {
+      if (seg.length && t[i] - seg[seg.length - 1][1] <= gap) seg[seg.length - 1][1] = t[i];
+      else seg.push([t[i], t[i]]);
+    }
+    for (i = 0; i < seg.length; i++) {
+      var end = seg[i][1];
+      seg[i][1] = Math.min(data.to, data.to - end <= gap ? data.to : end + data.bucket);
+    }
+    return seg;
+  }
+
+  function draw() {
+    var w = cv.clientWidth, ratio = window.devicePixelRatio || 1, g = cv.getContext('2d');
+    var dark = /\bdark\b/.test(document.documentElement.className);
+    cv.width = w * ratio; cv.height = H * ratio;
+    g.scale(ratio, ratio);
+    g.font = '11px sans-serif';
+    if (!data) return;
+    var pw = w - L - R, ph = H - T - B, top = 1, i, k, p, stats = [], html = '';
+    for (k = 0; k < SERIES.length; k++) {
+      var s = data.series[SERIES[k][0]], lo = null, hi = null, last = data.alive ? s.prev : null;
+      if (last !== null) lo = hi = last;
+      for (i = 0; i < s.points.length; i++) {
+        p = s.points[i];
+        if (lo === null || p[2] < lo) lo = p[2];
+        if (hi === null || p[3] > hi) hi = p[3];
+        last = p[1];
+      }
+      if (hi > top) top = hi;
+      stats.push([lo, hi, last]);
+    }
+    var mag = Math.pow(10, Math.floor(Math.log(top / 4) / Math.LN10)), step = mag;
+    while (step * 4 < top) step += mag;
+    top = step * 4;
+    function X(t) { return L + (t - data.from) / (data.to - data.from) * pw; }
+    function Y(v) { return T + ph - v / top * ph; }
+
+    g.lineWidth = 1;
+    g.strokeStyle = dark ? '#3a4658' : '#e2e8f0';
+    g.fillStyle = dark ? '#94a3b8' : '#64748b';
+    g.textAlign = 'right';
+    for (i = 0; i <= 4; i++) {
+      var y = Math.round(Y(step * i)) + 0.5;
+      g.beginPath(); g.moveTo(L, y); g.lineTo(w - R, y); g.stroke();
+      g.fillText(+(step * i).toFixed(2), L - 5, y + 4);
+    }
+    var len = data.to - data.from, ticks = [10,30,60,300,600,900,1800,3600,7200,10800,21600,43200,86400,172800,432000,864000,2592000,5184000,7776000];
+    var most = Math.max(2, Math.floor(pw / 80)), tick = ticks[ticks.length - 1];
+    for (i = 0; i < ticks.length; i++) if (len / ticks[i] <= most) { tick = ticks[i]; break; }
+    var tz = new Date(data.from * 1000).getTimezoneOffset() * 60;
+    g.textAlign = 'center';
+    for (var t = Math.ceil((data.from - tz) / tick) * tick + tz; t <= data.to; t += tick) {
+      var x = Math.round(X(t)) + 0.5;
+      g.beginPath(); g.moveTo(x, T); g.lineTo(x, T + ph); g.stroke();
+      g.fillText(stamp(t, len), Math.max(L + 14, Math.min(w - 22, x)), H - 4);
+    }
+
+    var seg = segments();
+    g.save();
+    g.beginPath(); g.rect(L, T - 1, pw, ph + 2); g.clip();
+    for (k = 0; k < SERIES.length; k++) {
+      p = data.series[SERIES[k][0]].points;
+      var val = data.series[SERIES[k][0]].prev, j = 0;
+      g.strokeStyle = SERIES[k][2];
+      g.beginPath();
+      for (i = 0; i < seg.length; i++) {
+        var started = val !== null;
+        if (started) g.moveTo(X(seg[i][0]), Y(val));
+        for (; j < p.length && p[j][0] <= seg[i][1]; j++) {
+          if (started) g.lineTo(X(p[j][0]), Y(val));
+          else g.moveTo(X(p[j][0]), Y(p[j][1]));
+          val = p[j][1]; started = true;
+          g.lineTo(X(p[j][0]), Y(val));
+        }
+        if (started) g.lineTo(X(seg[i][1]), Y(val));
+      }
+      g.stroke();
+    }
+    g.restore();
+    if (drag) {
+      g.fillStyle = 'rgba(2,132,199,0.25)';
+      g.fillRect(Math.min(drag[0], drag[1]), T, Math.abs(drag[1] - drag[0]), ph);
+    }
+    function num(v) { return v === null ? '-' : Math.round(v * 10) / 10; }
+    for (k = 0; k < SERIES.length; k++)
+      html += '<span><i style="background:' + SERIES[k][2] + '"></i>' + SERIES[k][1] + ': ' + num(stats[k][2]) +
+              ' (min ' + num(stats[k][0]) + ', max ' + num(stats[k][1]) + ')</span>';
+    document.getElementById('graph-legend').innerHTML = html;
+    document.getElementById('graph-info').innerHTML = stamp(data.from, 90000) + ' to ' + stamp(data.to, 90000) +
+      (live ? ', live' : ', paused') + (seg.length ? '' : ', no data in this range');
+  }
+
+  function mouseX(e) {
+    var x = (e || window.event).clientX - cv.getBoundingClientRect().left;
+    return Math.max(L, Math.min(cv.clientWidth - R, x));
+  }
+  cv.onmousedown = function (e) {
+    e = e || window.event;
+    if (e.button > 1 || !data) return;
+    var x = mouseX(e);
+    drag = [x, x];
+    if (e.preventDefault) e.preventDefault();
+    document.onmousemove = function (ev) { drag[1] = mouseX(ev); draw(); };
+    document.onmouseup = function (ev) {
+      var x0 = drag[0], x1 = mouseX(ev), pw = cv.clientWidth - L - R;
+      document.onmousemove = document.onmouseup = null;
+      drag = null;
+      if (Math.abs(x1 - x0) < 5) { draw(); return; }
+      var from = data.from + (Math.min(x0, x1) - L) / pw * (data.to - data.from);
+      var to = data.from + (Math.max(x0, x1) - L) / pw * (data.to - data.from);
+      if (to - from < 60) { var mid = (from + to) / 2; from = mid - 30; to = mid + 30; }
+      view(Math.round(from), Math.round(to));
+    };
+  };
+
+  /* In-place page refresh (replaces meta refresh, so the zoom survives). */
+  function refreshPage() {
+    var r = new XMLHttpRequest();
+    r.open('GET', '/?_=' + new Date().getTime(), true);
+    r.onreadystatechange = function () {
+      if (r.readyState !== 4) return;
+      setTimeout(refreshPage, 5000);
+      if (r.status !== 200) return;
+      var doc = document.implementation.createHTMLDocument('');
+      doc.documentElement.innerHTML = r.responseText;
+      var ids = ['meta', 'live'], f = document.activeElement, i;
+      for (i = 0; i < ids.length; i++) {
+        var src = doc.getElementById(ids[i]), dst = document.getElementById(ids[i]);
+        /* don't yank a control out from under the user */
+        if (src && dst && !(f && /^(INPUT|SELECT)$/.test(f.tagName) && f.type !== 'checkbox' && dst.contains(f)))
+          dst.innerHTML = src.innerHTML;
+      }
+      var m = /var LAST_DATA = (\d+)|const lastData = (\d+)/.exec(r.responseText);
+      if (m && new Date().getTime() - (m[1] || m[2]) > 60000) {
+        var v = document.querySelectorAll('.card-value');
+        for (i = 0; i < v.length; i++) v[i].style.opacity = '0.35';
+      }
+    };
+    r.send();
+  }
+
+  /* Graph re-reads only while its end is at "now"; wide views re-read less often. */
+  setInterval(function () {
+    if (live && !drag && !xhr && data && now() - b >= Math.max(5, Math.floor(span / 600))) view(now() - span, now());
+    else if (live && !data && !xhr) load();
+  }, 1000);
+  window.addEventListener('resize', draw, false);
+  document.addEventListener('DOMContentLoaded', function () {
+    document.getElementById('theme-toggle').addEventListener('click', draw, false);
+    setTimeout(refreshPage, 5000);
+  }, false);
+  view(now() - span, now());
+})();
+</script>
+"""
 
 
 def random_token(n=8):
@@ -599,7 +813,7 @@ SETTINGS_REGISTERS = {
     },
     "comeback_voltage": {
         "reg": 0x13A2, "query_reg": 0x13A2,
-        "label": "Battery Comeback Voltage",
+        "label": "Switch to battery if Vbatt &gt;",
         "type": "int", "scale": 0.1, "unit": "V",
         "min": 200, "max": 300, "step": 1,   # 20.0–30.0 V
     },
@@ -613,7 +827,7 @@ SETTINGS_REGISTERS = {
     # Battery comeback (restore) voltages
     "comeback_utility_voltage": {
         "reg": 0x13A1, "query_reg": 0x13A1,
-        "label": "Utility Comeback Voltage",
+        "label": "Switch to utility if Vbatt &lt;",
         "type": "int", "scale": 0.1, "unit": "V",
         "min": 200, "max": 300, "step": 1,   # 20.0-30.0 V
     },
@@ -642,15 +856,15 @@ SETTINGS_REGISTERS = {
         "type": "bool", "scale": 1, "unit": "",
     },
     # Charging priority: what sources can charge the battery
-    # 0=CSO (Utility-Solar), 1=SNU (Solar-Night-Utility), 2=OSO (Only Solar)
+    # 0=CSO (Solar first), 1=SNU (Solar+utility at the same time), 2=OSO (Only Solar)
     "charging_priority": {
         "reg": 0x1399, "query_reg": 0x1399,
         "label": "Charging Priority",
         "type": "enum", "scale": 1, "unit": "",
         "choices": [
-            (0, "CSO (Utility-Solar)"),
-            (1, "SNU (Solar-Night-Utility)"),
-            (2, "OSO (Only Solar)"),
+            (0, "CSO (Solar first)"),
+            (1, "SNU (Solar+utility constantly)"),
+            (2, "OSO (Only solar)"),
         ],
     },
     # Max utility charge current (A) - limits grid power used for battery charging
@@ -1134,7 +1348,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="refresh" content="5">
+<noscript><meta http-equiv="refresh" content="5"></noscript>
 <title>Easun Monitor</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -1372,11 +1586,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <h1>⚡ Easun SMH-III Monitor</h1>
   <button id="theme-toggle" onclick="toggleTheme()">🌙 Dark mode</button>
 </div>
-<div class="meta">
+<div class="meta" id="meta">
   {device_info}
-  &nbsp;|&nbsp; Auto-refresh 15s &nbsp;|&nbsp; Last data: {last_data}
+  &nbsp;|&nbsp; Auto-refresh 5s &nbsp;|&nbsp; Last data: {last_data}
 </div>
-{content}
+{graph}
+<div id="live">{content}</div>
 <script>
   /* ── Stale-data dimming ── */
   const lastData = {last_data_ts};
@@ -1775,6 +1990,7 @@ def build_dashboard():
         last_data=last_data_str,
         last_data_ts=last_data_ts,
         content=html,
+        graph=GRAPH_HTML,
     )
 
 
@@ -1823,6 +2039,17 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", len(body))
             self.end_headers()
             self.wfile.write(body)
+
+        elif path == "/history":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                t_from, t_to = int(q["from"][0]), int(q["to"][0])
+                points = min(1500, max(50, int(q.get("n", ["600"])[0])))
+                if t_to <= t_from:
+                    raise ValueError("empty time range")
+                self._json_reply(200, read_history(t_from, t_to, points))
+            except Exception as e:
+                self._json_reply(400, {"error": str(e)})
 
         elif path == "/settings":
             with state_lock:
